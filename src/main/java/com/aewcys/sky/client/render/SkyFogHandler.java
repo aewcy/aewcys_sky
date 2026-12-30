@@ -64,14 +64,24 @@ public final class SkyFogHandler {
             }
         }
 
-        // 将雨前微雾 / 阴雨雷暴冷灰青雨雾色（高画质下严格跟头顶本地云态走，远处雨墙没推到时不提前糊雾）
+        // 将雨前微雾 / 纯阴天轻灰远雾 / 阴雨雷暴冷灰青雨雾色（高画质下严格跟头顶本地云态走）
         float rain = level.getRainLevel(partialTick);
         float wWave = (mode == RenderEnvDetector.ActiveMode.HIGH_VOLUMETRIC) ? SkyMoodController.getWWave() : 0.0f;
         float wStorm = (mode == RenderEnvDetector.ActiveMode.HIGH_VOLUMETRIC) ? SkyMoodController.getWStorm() : 0.0f;
+        float wOvercast = (mode == RenderEnvDetector.ActiveMode.HIGH_VOLUMETRIC) ? SkyMoodController.getWOvercast() : 0.0f;
         float stormVis = (mode == RenderEnvDetector.ActiveMode.HIGH_VOLUMETRIC)
                 ? Mth.clamp(wStorm, 0.0f, 1.0f)
                 : Mth.clamp(rain * 0.95f, 0.0f, 1.0f);
+        float overcastVis = Mth.clamp(wOvercast * (1.0f - stormVis), 0.0f, 1.0f);
         float omenVis = Mth.clamp(wWave * (1.0f - stormVis), 0.0f, 1.0f);
+        if (overcastVis > 0.02f) {
+            float cr = Mth.lerp(dayFactor, 0.055f, 0.60f);
+            float cg = Mth.lerp(dayFactor, 0.064f, 0.64f);
+            float cb = Mth.lerp(dayFactor, 0.088f, 0.69f);
+            r = Mth.lerp(overcastVis * 0.55f, r, cr);
+            g = Mth.lerp(overcastVis * 0.55f, g, cg);
+            b = Mth.lerp(overcastVis * 0.55f, b, cb);
+        }
         if (omenVis > 0.02f) {
             float or = Mth.lerp(dayFactor, 0.08f, 0.50f);
             float og = Mth.lerp(dayFactor, 0.10f, 0.56f);
@@ -146,28 +156,36 @@ public final class SkyFogHandler {
             float rain = level.getRainLevel(partialTick);
             float wWave = (mode == RenderEnvDetector.ActiveMode.HIGH_VOLUMETRIC) ? SkyMoodController.getWWave() : 0.0f;
             float wStorm = (mode == RenderEnvDetector.ActiveMode.HIGH_VOLUMETRIC) ? SkyMoodController.getWStorm() : 0.0f;
-            // 高画质下仅随头顶本地雷暴/排云收近雾距，确保晴空站位能远眺天边压来的黑云雨墙
+            float wOvercast = (mode == RenderEnvDetector.ActiveMode.HIGH_VOLUMETRIC) ? SkyMoodController.getWOvercast() : 0.0f;
+            // 高画质下仅随头顶本地雷暴/阴天/排云收近雾距，确保晴空站位能远眺天边压来的黑云雨墙
             float stormVis = (mode == RenderEnvDetector.ActiveMode.HIGH_VOLUMETRIC)
                     ? Mth.clamp(wStorm, 0.0f, 1.0f)
                     : Mth.clamp(rain * 0.95f, 0.0f, 1.0f);
+            float overcastVis = Mth.clamp(wOvercast * (1.0f - stormVis), 0.0f, 1.0f);
             float omenVis = Mth.clamp(wWave * (1.0f - stormVis), 0.0f, 1.0f);
 
-            // 晴空/雨后：彻底放开原版雾距（4096m+），绝不再把低空平视限制在 768m 内
+            // 晴空/雨后：彻底放开原版雾距（4096m+）；纯阴天保留远山轮廓并铺淡灰轻远雾（2600m / 1400m）
             float clearFar = Math.max(far, 4096.0f);
             float clearNear = Math.max(near, clearFar * 0.85f);
+            float baseFar = Mth.lerp(overcastVis, clearFar, Math.min(clearFar, 2600.0f));
+            float baseNear = Mth.lerp(overcastVis, clearNear, Math.min(clearNear, 1400.0f));
 
             if (stormVis > 0.02f) {
-                float targetFar = Mth.lerp(stormVis, clearFar, 220.0f);
-                float targetNear = Mth.lerp(stormVis, clearNear, 48.0f);
+                float targetFar = Mth.lerp(stormVis, baseFar, 220.0f);
+                float targetNear = Mth.lerp(stormVis, baseNear, 48.0f);
                 near = Math.min(targetNear, targetFar - 24.0f);
                 far = Math.max(64.0f, targetFar);
                 changed = true;
             } else if (omenVis > 0.02f) {
                 // 将雨前排云：只起一层温和远雾，中远山依然清晰可见
-                float targetFar = Mth.lerp(omenVis, clearFar, Math.min(clearFar, 1100.0f));
-                float targetNear = Mth.lerp(omenVis, clearNear, Math.min(clearNear, 420.0f));
+                float targetFar = Mth.lerp(omenVis, baseFar, Math.min(baseFar, 1100.0f));
+                float targetNear = Mth.lerp(omenVis, baseNear, Math.min(baseNear, 420.0f));
                 near = Math.min(targetNear, targetFar - 60.0f);
                 far = Math.max(160.0f, targetFar);
+                changed = true;
+            } else if (overcastVis > 0.02f) {
+                near = Math.min(baseNear, baseFar - 120.0f);
+                far = baseFar;
                 changed = true;
             } else if (mode == RenderEnvDetector.ActiveMode.HIGH_VOLUMETRIC) {
                 near = clearNear;

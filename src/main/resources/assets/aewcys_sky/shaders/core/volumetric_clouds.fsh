@@ -28,11 +28,11 @@ uniform float uEasternTint;
 uniform float uCirrusStrength;
 uniform float uHideGround;
 
-// 平流锋面双态气象权重：A=(晴空万里, 独峰巨云, 毛卷云, 排云异兆), B=(黑云雷暴, 雨后初霁)
+// 平流锋面双态气象权重：A=(晴空万里, 独峰巨云, 毛卷云, 排云异兆), B=(黑云雷暴, 雨后初霁, 纯阴天)
 uniform vec4 uPrevMoodA;
-uniform vec2 uPrevMoodB;
+uniform vec3 uPrevMoodB;
 uniform vec4 uNextMoodA;
-uniform vec2 uNextMoodB;
+uniform vec3 uNextMoodB;
 uniform vec4 uFrontDirPos;      // xy=风向单位向量, z=锋面相对锚点距离, w=半带宽(<=1 表示稳定态)
 uniform vec2 uFrontOriginRelXZ; // 世界锚点 - 相机XZ
 uniform vec2 uWindOffset;       // 连续风程累计位移（世界米，向 +windDir 飘移）
@@ -210,7 +210,7 @@ float evalMassifSdf(
     return d;
 }
 
-void evalLocalMood(vec2 relXZ, vec2 worldXZ, out vec4 moodA, out vec2 moodB) {
+void evalLocalMood(vec2 relXZ, vec2 worldXZ, out vec4 moodA, out vec3 moodB) {
     if (uFrontDirPos.w <= 1.0) {
         moodA = uNextMoodA;
         moodB = uNextMoodB;
@@ -235,7 +235,7 @@ void evalLocalMood(vec2 relXZ, vec2 worldXZ, out vec4 moodA, out vec2 moodB) {
             moodA.w += lead;
         }
     }
-    float s = moodA.x + moodA.y + moodA.z + moodA.w + moodB.x + moodB.y;
+    float s = moodA.x + moodA.y + moodA.z + moodA.w + moodB.x + moodB.y + moodB.z;
     if (s > 1e-4) {
         moodA /= s;
         moodB /= s;
@@ -394,13 +394,69 @@ float sampleLowScatterPuffs(vec3 localPos, vec3 planetCenter, float rIn, float r
     return f * 1.08 * uDensity;
 }
 
-// 采样融合了平流锋面与 6 种情绪云态的世界锁定三维密度
+// 纯阴天（层积/高层云）专用轻量高细节采样：仅 3~4 次纹理采样，兼顾多层滚动云肚、透光银缝与低层碎云絮
+float sampleOvercastDensity(
+        vec2 worldXZ, float h, bool includeDetail, out float outThick) {
+    outThick = 0.5;
+    if (h <= 0.015 || h >= 0.86) return 0.0;
+
+    vec2 advXZ = worldXZ - uWindOffset;
+    // 大尺度域扭曲：让阴云长波自然盘绕铺向天边，告别死板平行条纹与平整灰纸
+    vec2 oWarp = (texture(uWeatherMap, advXZ * 0.000024 + vec2(0.43, 0.29)).rg - 0.5) * 2100.0;
+    vec2 op = advXZ + oWarp;
+    // 略带风向拉伸的宽广层积云浪（从头顶一路透视堆叠到山脊地平线）
+    float oA = texture(uBaseShape3D, vec3(op.x * 0.000088, 0.34, op.y * 0.000130)).r;
+    float oB = texture(uBaseShape3D, vec3(op.x * 0.00023 + 0.31, 0.58, op.y * 0.00029 + 0.17)).r;
+    float thickRaw = clamp(oA * 0.62 + oB * 0.38, 0.0, 1.0);
+    // 拉开薄厚两极：0.16=透亮银白薄纱，0.96=厚重冷灰云肚（始终保持满天阴云无蓝洞）
+    outThick = smoothstep(0.20, 0.80, thickRaw);
+
+    float mainDens = 0.0;
+    // 主阴云层：厚云肚天然垂得更低，自然做出立体底面起伏
+    float baseD = 0.13 + (1.0 - outThick) * 0.12;
+    float spanD = 0.24 + outThick * 0.36;
+    float lh = (h - baseD) / max(0.12, spanD);
+    if (lh > 0.0 && lh < 1.0) {
+        float hGrad = smoothstep(0.0, 0.18, lh) * smoothstep(1.0, 0.62, lh);
+        float texDetail = 0.5;
+        if (includeDetail) {
+            vec2 dt = texture(uDetail3D, vec3(op.x * 0.00058, 0.24 + lh * 0.32, op.y * 0.00062)).rg;
+            texDetail = dt.r * 0.64 + dt.g * 0.36;
+            // 用细腻羽状纹路微刻云底褶皱，不做气泡膜圆包
+            float ripple = (texDetail - 0.48) * mix(0.42, 0.22, outThick);
+            mainDens = clamp(hGrad * (0.48 + outThick * 0.88) + ripple * smoothstep(0.0, 0.22, hGrad), 0.0, 1.38);
+        } else {
+            mainDens = hGrad * (0.48 + outThick * 0.88);
+        }
+    }
+
+    // 低层稀疏碎阴云（fractus）：飘得稍快的浅灰碎缕，提供强烈的层次纵深感
+    float scudDens = 0.0;
+    if (h < 0.23) {
+        vec2 sXZ = worldXZ - uWindOffset * 1.18;
+        float scudMask = smoothstep(0.56, 0.86, texture(uWeatherMap, sXZ * 0.000090 + vec2(0.53, 0.17)).r);
+        if (scudMask > 0.04) {
+            float sh = smoothstep(0.02, 0.09, h) * smoothstep(0.22, 0.10, h);
+            float sf = includeDetail
+                    ? texture(uDetail3D, vec3(sXZ.x * 0.00082, 0.67, sXZ.y * 0.00082)).r
+                    : 0.65;
+            scudDens = scudMask * sh * smoothstep(0.28, 0.84, sf) * 0.72;
+            if (scudDens > 0.08) {
+                outThick = max(outThick, 0.62);
+            }
+        }
+    }
+
+    return max(mainDens, scudDens) * uDensity;
+}
+
+// 采样融合了平流锋面与 7 种情绪云态的世界锁定三维密度
 float sampleCloudDensity(
         vec3 localPos, vec3 planetCenter, float rIn, float rOut,
         bool includeDetail, bool singleTowerHint, vec2 hintCell, vec2 hintCenter,
         out float coreBrightBoost, out float outEnvDist, out float outTowerH,
         out bool outHitTower, out vec2 outActiveCell, out vec2 outActiveCenter,
-        out vec4 outMoodA, out vec2 outMoodB) {
+        out vec4 outMoodA, out vec3 outMoodB, out float outOverThick) {
     coreBrightBoost = 0.0;
     outEnvDist = -1.0;
     outTowerH = 0.0;
@@ -409,6 +465,7 @@ float sampleCloudDensity(
     outActiveCenter = hintCenter;
     outMoodA = uNextMoodA;
     outMoodB = uNextMoodB;
+    outOverThick = 0.5;
 
     float dist = length(localPos - planetCenter);
     float h = (dist - rIn) / max(1.0, rOut - rIn);
@@ -423,6 +480,12 @@ float sampleCloudDensity(
     float wWave = outMoodA.w;
     float wStorm = outMoodB.x;
     float wPost = outMoodB.y;
+    float wOver = outMoodB.z;
+
+    // 纯阴天极速高细节通道：跳过所有无关云型采样，帧率提升数倍且层次丰富
+    if (wOver >= 0.96) {
+        return sampleOvercastDensity(worldXZ, h, includeDetail, outOverThick);
+    }
 
     // 纯「独峰巨云」模式：单侧巨云山系 + 极稀疏低空小碎云衬托，大片晴空彻底留白
     if (wCong >= 0.98) {
@@ -476,50 +539,75 @@ float sampleCloudDensity(
     float nfWave = wWave * invOther;
     float nfStorm = wStorm * invOther;
     float nfPost = wPost * invOther;
+    float nfOver = wOver * invOther;
 
     float heightWorld = dist - uPlanetRadius;
+    // 锋面中若包含纯阴天，直接复用同源 sampleOvercastDensity 混合，交界处零跳变
+    float overDens = 0.0;
+    if (nfOver > 0.02) {
+        overDens = sampleOvercastDensity(worldXZ, h, includeDetail, outOverThick);
+    }
+    float nonOverWeight = max(0.0, 1.0 - nfOver);
+    if (nonOverWeight <= 0.02) {
+        outTowerH = mix(h, towerH, wCong);
+        return mix(overDens, towerDens, wCong);
+    }
+    float invNonOver = 1.0 / max(1e-4, nonOverWeight);
+    float eFair = nfFair * invNonOver;
+    float eCir = nfCir * invNonOver;
+    float eWave = nfWave * invNonOver;
+    float eStorm = nfStorm * invNonOver;
+    float ePost = nfPost * invNonOver;
+
     // 统一使用连续风程位移 uWindOffset，所有云型同向顺风飘移且切换零跳变
     vec2 advXZ = worldXZ - uWindOffset;
     vec4 wMacro = texture(uWeatherMap, advXZ * 0.000052);
     vec4 wSub = texture(uWeatherMap, (worldXZ - uWindOffset * 1.05) * 2.25 * 0.000052 + vec2(0.37, 0.61));
-    // wElev 拉宽一倍频率并与 wMacro 保持同速，确保同一朵云共享连贯统一的云底，杜绝双层 UFO 叠盘
-    vec4 wElev = texture(uWeatherMap, advXZ * 0.62 * 0.000080 + vec2(0.67, 0.19));
+    vec4 wElev = (eStorm > 0.96)
+            ? vec4(0.5)
+            : texture(uWeatherMap, advXZ * 0.62 * 0.000080 + vec2(0.67, 0.19));
 
-    // 低频疏密门控：将晴朗疏云数量直接砍掉约三分之二，留下的每一朵依旧饱满立体（绝不退回白米粒）
-    float fairGate = smoothstep(0.50, 0.76, texture(uWeatherMap, advXZ * 0.000024 + vec2(0.29, 0.71)).r);
-    float covScale = mix(0.48, 1.30, clamp(uCoverage, 0.0, 1.0));
-    float fairCluster = smoothstep(0.46, 0.82, wMacro.r) * 0.90 * fairGate;
-    float fairSidePuff = smoothstep(0.68, 0.94, wSub.r) * smoothstep(0.48, 0.80, wMacro.r) * fairGate * 0.48;
-    float covFair = max(fairCluster, fairSidePuff) * covScale;
-    float covCir = max(0.0, smoothstep(0.62, 0.92, wSub.r) * 0.18);
-    float covPost = smoothstep(0.44, 0.86, wMacro.r * 0.55 + wSub.r * 0.45) * 0.82;
-    // 黑云压城：高覆盖但留极少薄裂隙供冷白“破光”穿透
-    float covStorm = mix(0.72, 1.0, smoothstep(0.14, 0.56, wMacro.r * 0.72 + wSub.g * 0.28));
+    // 低频疏密门控（仅疏云/雨后参与计算，纯雷暴跳过节省带宽）
+    float fairCluster = 0.0;
+    float covFair = 0.0;
+    if (eFair > 0.02 || ePost > 0.02) {
+        float fairGate = smoothstep(0.50, 0.76, texture(uWeatherMap, advXZ * 0.000024 + vec2(0.29, 0.71)).r);
+        float covScale = mix(0.48, 1.30, clamp(uCoverage, 0.0, 1.0));
+        fairCluster = smoothstep(0.46, 0.82, wMacro.r) * 0.90 * fairGate;
+        float fairSidePuff = smoothstep(0.68, 0.94, wSub.r) * smoothstep(0.48, 0.80, wMacro.r) * fairGate * 0.48;
+        covFair = max(fairCluster, fairSidePuff) * covScale;
+    }
+    float covCir = (eCir > 0.02) ? max(0.0, smoothstep(0.62, 0.92, wSub.r) * 0.18) : 0.0;
+    float covPost = (ePost > 0.02) ? (smoothstep(0.44, 0.86, wMacro.r * 0.55 + wSub.r * 0.45) * 0.82) : 0.0;
+    float covStorm = (eStorm > 0.02) ? mix(0.72, 1.0, smoothstep(0.14, 0.56, wMacro.r * 0.72 + wSub.g * 0.28)) : 0.0;
 
-    // 排云异兆（山雨欲来）：中高空双频弯曲波带，自然断口与羽状碎边
-    vec2 wCoord = advXZ;
-    vec2 wWarpBig = (texture(uWeatherMap, wCoord * 0.000034 + vec2(0.21, 0.43)).rg - 0.5) * 1800.0;
-    vec2 wWarpMid = (texture(uWeatherMap, (wCoord + wWarpBig * 0.45) * 0.000095 + vec2(0.63, 0.17)).gb - 0.5) * 680.0;
-    float ribAxis = (wCoord.x + wWarpBig.x + wWarpMid.x) * 0.78 + (wCoord.y + wWarpBig.y + wWarpMid.y) * 0.62;
-    float ribMain = 0.5 + 0.5 * sin(ribAxis * 0.0030 + wWarpMid.x * 0.0018);
-    float ribSub = 0.5 + 0.5 * sin(ribAxis * 0.0067 - wWarpMid.y * 0.0024 + 1.35);
-    float ribs = smoothstep(0.28, 0.80, ribMain * 0.68 + ribSub * 0.32);
-    float waveCluster = smoothstep(0.18, 0.68, texture(uWeatherMap, wCoord * 0.000034 + vec2(0.51, 0.09)).r);
-    float waveBreak = smoothstep(0.14, 0.66, wMacro.r * 0.56 + wSub.g * 0.44);
-    float covWave = ribs * mix(0.14, 0.90, waveBreak * mix(0.55, 1.0, waveCluster));
+    // 排云异兆（仅排云权重 > 0.02 时采样，彻底省掉纯雷暴/晴空下的 3 次额外贴图读取！）
+    float covWave = 0.0;
+    if (eWave > 0.02) {
+        vec2 wCoord = advXZ;
+        vec2 wWarpBig = (texture(uWeatherMap, wCoord * 0.000034 + vec2(0.21, 0.43)).rg - 0.5) * 1800.0;
+        vec2 wWarpMid = (texture(uWeatherMap, (wCoord + wWarpBig * 0.45) * 0.000095 + vec2(0.63, 0.17)).gb - 0.5) * 680.0;
+        float ribAxis = (wCoord.x + wWarpBig.x + wWarpMid.x) * 0.78 + (wCoord.y + wWarpBig.y + wWarpMid.y) * 0.62;
+        float ribMain = 0.5 + 0.5 * sin(ribAxis * 0.0030 + wWarpMid.x * 0.0018);
+        float ribSub = 0.5 + 0.5 * sin(ribAxis * 0.0067 - wWarpMid.y * 0.0024 + 1.35);
+        float ribs = smoothstep(0.28, 0.80, ribMain * 0.68 + ribSub * 0.32);
+        float waveCluster = smoothstep(0.18, 0.68, texture(uWeatherMap, wCoord * 0.000034 + vec2(0.51, 0.09)).r);
+        float waveBreak = smoothstep(0.14, 0.66, wMacro.r * 0.56 + wSub.g * 0.44);
+        covWave = ribs * mix(0.14, 0.90, waveBreak * mix(0.55, 1.0, waveCluster));
+    }
 
     float baseCoverage = clamp(
-            covFair * nfFair + covCir * nfCir + covWave * nfWave + covStorm * nfStorm + covPost * nfPost
+            covFair * eFair + covCir * eCir + covWave * eWave + covStorm * eStorm + covPost * ePost
                     + uExternalDensityBoost,
             0.0, 1.0);
     if (baseCoverage <= 0.025) {
-        outTowerH = towerH;
-        return towerDens * wCong;
+        outTowerH = mix(h, towerH, wCong);
+        return mix(mix(0.0, overDens, nfOver), towerDens, wCong);
     }
 
     // 黑云翻涌底面：改用大尺度域扭曲 Perlin-Worley 连续云带（彻底告别规则 Worley 气泡膜/鸡蛋托！）
     float stormRoll = 0.5;
-    if (nfStorm > 0.02) {
+    if (eStorm > 0.02) {
         vec2 sWarp = (texture(uWeatherMap, advXZ * 0.000038 + vec2(0.17, 0.61)).rg - 0.5) * 1400.0;
         vec2 sp = (worldXZ - uWindOffset * 0.96) + sWarp;
         float rollA = texture(uBaseShape3D, vec3(sp.x * 0.000095, 0.28, sp.y * 0.000095)).r;
@@ -527,41 +615,41 @@ float sampleCloudDensity(
         stormRoll = clamp(rollA * 0.68 + rollB * 0.32, 0.0, 1.0);
     }
 
-    float flatten = nfWave * 0.48;
+    float flatten = eWave * 0.48;
     float baseCalm = 0.06 + wElev.b * 0.14 * (1.0 - flatten) + (1.0 - fairCluster) * 0.04 * (1.0 - flatten)
-            + nfWave * (0.24 + (wElev.r - 0.5) * 0.12);
+            + eWave * (0.24 + (wElev.r - 0.5) * 0.12);
     float baseStorm = 0.03 + (1.0 - stormRoll) * 0.14;
-    float localBaseH = clamp(mix(baseCalm, baseStorm, nfStorm), 0.02, 0.56);
+    float localBaseH = clamp(mix(baseCalm, baseStorm, eStorm), 0.02, 0.56);
 
     float heightPotential = pow(clamp(wMacro.g * 0.62 + fairCluster * 0.55, 0.0, 1.0), 1.20);
-    float spanFair = mix(0.28, 0.54, heightPotential); // 拉挺高宽比，告别扁平飞碟
+    float spanFair = mix(0.28, 0.54, heightPotential);
     float spanWave = mix(0.14, 0.24, clamp(wSub.g * 0.7 + wMacro.b * 0.3, 0.0, 1.0));
     float spanStorm = mix(0.58, 0.94, wMacro.r * 0.55 + stormRoll * 0.45);
     float spanPost = mix(0.26, 0.48, heightPotential);
-    float localSpan = spanFair * nfFair + 0.16 * nfCir
-            + spanWave * nfWave + spanStorm * nfStorm + spanPost * nfPost;
+    float localSpan = spanFair * eFair + 0.16 * eCir
+            + spanWave * eWave + spanStorm * eStorm + spanPost * ePost;
 
     float localTopH = min(0.98, localBaseH + localSpan);
     float lh = (h - localBaseH) / max(0.10, localTopH - localBaseH);
     if (lh <= 0.0 || lh >= 1.0) {
-        outTowerH = towerH;
-        return towerDens * wCong;
+        outTowerH = mix(h, towerH, wCong);
+        return mix(mix(0.0, overDens, nfOver), towerDens, wCong);
     }
 
-    float cloudType = clamp(mix(heightPotential * 0.55, 0.95, nfStorm) + 0.20 * nfWave, 0.05, 1.0);
+    float cloudType = clamp(mix(heightPotential * 0.55, 0.95, eStorm) + 0.20 * eWave, 0.05, 1.0);
     float hGrad = cloudHeightGradient(lh, cloudType);
     if (hGrad <= 0.005) {
-        outTowerH = towerH;
-        return towerDens * wCong;
+        outTowerH = mix(h, towerH, wCong);
+        return mix(mix(0.0, overDens, nfOver), towerDens, wCong);
     }
 
     vec3 pBase = vec3(advXZ.x, heightWorld, advXZ.y);
-    float warpAmt = (1.0 - nfWave * 0.28) * (1.0 + nfStorm * 0.55);
-    vec3 convectWarp = (texture(uBaseShape3D, pBase * vec3(0.00018, 0.00014, 0.00018) + vec3(0.23, uTime * uCloudSpeed * 0.008 * nfStorm, 0.51)).rgb - 0.5) * warpAmt;
+    float warpAmt = (1.0 - eWave * 0.28) * (1.0 + eStorm * 0.55);
+    vec3 convectWarp = (texture(uBaseShape3D, pBase * vec3(0.00018, 0.00014, 0.00018) + vec3(0.23, uTime * uCloudSpeed * 0.008 * eStorm, 0.51)).rgb - 0.5) * warpAmt;
     // 真 3D 菜花坐标扭曲：直接把光滑椭圆轮廓和平底揉成蓬松凹凸云包
     vec3 wWarpA = texture(uBaseShape3D, pBase * 0.00044 + vec3(0.17, 0.31, 0.59)).gba - 0.5;
     vec3 wWarpB = texture(uDetail3D, pBase * 0.00098 - vec3(0.29, 0.13, 0.43)).rgb - 0.5;
-    float billowWarpStr = mix(1.0, 0.55, nfWave) * (1.0 - nfStorm * 0.28);
+    float billowWarpStr = mix(1.0, 0.55, eWave) * (1.0 - eStorm * 0.28);
     vec3 pSample = pBase
             + vec3(lh * 150.0, 0.0, lh * 45.0)
             + convectWarp * vec3(210.0, 135.0 * lh, 210.0)
@@ -571,30 +659,30 @@ float sampleCloudDensity(
     float lowFbm = baseLarge.g * 0.625 + baseLarge.b * 0.25 + baseLarge.a * 0.125;
     float shapeLarge = remap(baseLarge.r, -(1.0 - lowFbm), 1.0, 0.0, 1.0);
 
-    vec4 baseSmall = texture(uBaseShape3D, pSample * vec3(0.00062, 0.00058, 0.00062) + vec3(0.41, 0.12, 0.29));
-    float smallShape = clamp(baseSmall.r * 0.68 + baseSmall.g * 0.32, 0.0, 1.0);
-    float mainShape = mix(smallShape, shapeLarge, smoothstep(0.08, 0.42, fairCluster + nfStorm * 0.85));
-    mainShape = mix(mainShape, mainShape * 0.58 + smallShape * 0.48, nfWave * 0.85);
+    float mainShape = shapeLarge;
+    if (eStorm < 0.96) {
+        vec4 baseSmall = texture(uBaseShape3D, pSample * vec3(0.00062, 0.00058, 0.00062) + vec3(0.41, 0.12, 0.29));
+        float smallShape = clamp(baseSmall.r * 0.68 + baseSmall.g * 0.32, 0.0, 1.0);
+        mainShape = mix(smallShape, shapeLarge, smoothstep(0.08, 0.42, fairCluster + eStorm * 0.85));
+        mainShape = mix(mainShape, mainShape * 0.58 + smallShape * 0.48, eWave * 0.85);
+    }
 
-    if (nfStorm > 0.02) {
-        // 薄裂隙透出的冷白“破光”口子
+    if (eStorm > 0.02) {
         float crack = smoothstep(0.32, 0.08, wMacro.r) * smoothstep(0.18, 0.72, lh);
         coreBrightBoost = crack * wStorm * 0.72;
     }
 
-    float turretTaper = mix(1.0, 0.70 + 0.48 * baseLarge.g, smoothstep(0.48, 0.96, lh) * (1.0 - nfStorm * 0.45));
+    float turretTaper = mix(1.0, 0.70 + 0.48 * baseLarge.g, smoothstep(0.48, 0.96, lh) * (1.0 - eStorm * 0.45));
     mainShape = clamp(mainShape * hGrad * turretTaper, 0.0, 1.0);
-    // 关键修复：baseCoverage 只决定长不长云，不再乘扁云体内部浓度（彻底告别半透明糊状水彩烟）
     float cloudWithCov = clamp(remap(mainShape, 1.0 - baseCoverage, 1.0, 0.0, 1.0), 0.0, 1.0)
             * smoothstep(0.0, 0.14, baseCoverage);
     if (cloudWithCov <= 0.002) {
-        outTowerH = towerH;
-        return towerDens * wCong;
+        outTowerH = mix(h, towerH, wCong);
+        return mix(mix(0.0, overDens, nfOver), towerDens, wCong);
     }
 
     float finalCloud = cloudWithCov;
     if (includeDetail) {
-        // 复刻图 3 巨云的真多尺度反向 Worley 凹凸雕边 + 外缘棉絮细啃（不再把两层细节平均抹平）
         vec3 dPos = pSample;
         float wMed = pow(clamp(texture(uBaseShape3D, dPos * 0.00048 + vec3(0.11, 0.07, 0.23)).g, 0.0, 1.0), 0.86);
         float wFlor = pow(clamp(texture(uDetail3D, dPos * 0.00105 - vec3(0.13, 0.41, 0.07)).r, 0.0, 1.0), 0.88);
@@ -602,8 +690,7 @@ float sampleCloudDensity(
 
         float sideMask = mix(0.58, 1.0, smoothstep(0.0, 0.14, lh));
         float billowCarve = ((wMed - 0.44) * 0.36 + (wFlor - 0.46) * 0.28 + (wWisp - 0.50) * 0.14)
-                * sideMask * mix(1.0, 0.80, nfWave) * (1.0 - nfStorm * 0.34);
-        // 撤掉内部 0.35 压制，让云肚和受光面都能长出立体菜花凹凸并投射蓝灰暗沟
+                * sideMask * mix(1.0, 0.80, eWave) * (1.0 - eStorm * 0.34);
         float carveMask = smoothstep(0.0, 0.08, cloudWithCov);
         float carved = clamp(cloudWithCov + billowCarve * carveMask, 0.0, 1.0);
 
@@ -613,10 +700,10 @@ float sampleCloudDensity(
     }
 
     float outerGuard = smoothstep(0.0, 0.03, h) * smoothstep(1.0, 0.90, h);
-    finalCloud *= outerGuard * smoothstep(0.0, mix(0.11, 0.07, nfStorm), lh) * smoothstep(1.0, 0.86, lh);
-    float moisture = mix(wMacro.b, 1.0, nfStorm * 0.85);
-    float densMul = mix(0.95, 1.48, moisture) * (1.0 + nfStorm * 0.36) * mix(1.0, 0.88, nfWave) * uDensity;
-    float otherDens = max(0.0, finalCloud * densMul);
+    finalCloud *= outerGuard * smoothstep(0.0, mix(0.11, 0.07, eStorm), lh) * smoothstep(1.0, 0.86, lh);
+    float moisture = mix(wMacro.b, 1.0, eStorm * 0.85);
+    float densMul = mix(0.95, 1.48, moisture) * (1.0 + eStorm * 0.36) * mix(1.0, 0.88, eWave) * uDensity;
+    float otherDens = mix(max(0.0, finalCloud * densMul), overDens, nfOver);
     outTowerH = mix(h, towerH, wCong);
     return mix(otherDens, towerDens, wCong);
 }
@@ -632,7 +719,7 @@ vec4 sampleHighCirrus(vec3 ro, vec3 rd, vec3 planetCenter, float rCirrus, vec3 l
     vec3 p = ro + rd * t;
     vec2 worldXZ = p.xz + uCameraPos.xz;
     vec4 cMoodA;
-    vec2 cMoodB;
+    vec3 cMoodB;
     evalLocalMood(p.xz, worldXZ, cMoodA, cMoodB);
     float effCirrus = max(uCirrusStrength, cMoodA.z * 0.58 + cMoodB.y * 0.20);
     if (effCirrus <= 0.005) return vec4(0.0);
@@ -656,7 +743,7 @@ vec4 sampleHighCirrus(vec3 ro, vec3 rd, vec3 planetCenter, float rCirrus, vec3 l
     float raw = max(strandA * 0.62 + micro * 0.38, strandB * 0.58 + micro * 0.42);
     float wisp = pow(smoothstep(0.48, 0.94, raw), 1.90) * regionMask;
     wisp *= smoothstep(0.03, 0.20, rd.y) * (1.0 - smoothstep(15000.0, 28000.0, t));
-    wisp *= (1.0 - cMoodB.x * 0.90) * effCirrus;
+    wisp *= (1.0 - clamp(cMoodB.x + cMoodB.z, 0.0, 1.0) * 0.92) * effCirrus;
     if (wisp <= 0.002) return vec4(0.0);
 
     vec3 col = mix(vec3(0.20, 0.25, 0.40), vec3(0.95, 0.97, 1.0), dayFactor);
@@ -664,28 +751,29 @@ vec4 sampleHighCirrus(vec3 ro, vec3 rd, vec3 planetCenter, float rCirrus, vec3 l
     return vec4(col, wisp);
 }
 
-// 3 阶多重散射 + Beer-Powder + 双瓣银边（加强菜花沟壑蓝灰自阴影，告别死白！）
+// 3 阶多重散射 + Beer-Powder + 双瓣银边（纯阴天走 2 步厚度透光，纯雷暴走 3 步提速）
 float computeLightEnergy(
         vec3 pos, vec3 lightDir, vec3 planetCenter, float rIn, float rOut,
         float cosLight, float stepDensity, float hNorm, float wCong,
-        bool hitTower, vec2 activeCell, vec2 activeCenter) {
+        bool hitTower, vec2 activeCell, vec2 activeCenter, int maxSteps) {
     float layerThick = max(250.0, rOut - rIn);
     float opticalDepth = 0.0;
     float lightStep = layerThick * mix(0.042, 0.044, wCong);
     float stepGrow = mix(1.44, 1.48, wCong);
     float extScale = mix(0.0115, 0.0110, wCong);
-    float dummyCore, dummyEnv, dummyTH;
+    float dummyCore, dummyEnv, dummyTH, dummyOverThick;
     bool dummyHit;
-    vec2 dummyCell, dummyCenter, dummyMB;
+    vec2 dummyCell, dummyCenter;
+    vec3 dummyMB;
     vec4 dummyMA;
 
     for (int i = 0; i < 8; i++) {
-        if (i >= uLightSteps) break;
+        if (i >= maxSteps) break;
         vec3 lp = pos + lightDir * (lightStep * (float(i) + 0.5));
         float d = sampleCloudDensity(
                 lp, planetCenter, rIn, rOut, i < 2,
                 hitTower, activeCell, activeCenter,
-                dummyCore, dummyEnv, dummyTH, dummyHit, dummyCell, dummyCenter, dummyMA, dummyMB);
+                dummyCore, dummyEnv, dummyTH, dummyHit, dummyCell, dummyCenter, dummyMA, dummyMB, dummyOverThick);
         opticalDepth += d * lightStep * extScale;
         lightStep *= stepGrow;
     }
@@ -806,6 +894,7 @@ void main() {
             vec3(0.94, 0.56, 0.36),
             dawnBase * 0.68);
     vec3 stormSkyHor = mix(vec3(0.032, 0.044, 0.075), vec3(0.22, 0.27, 0.34), dayFactor);
+    vec3 overSkyHor = mix(vec3(0.052, 0.062, 0.088), vec3(0.56, 0.60, 0.66), dayFactor);
     bool isEastSun = sunDir.x >= 0.0;
     vec3 easternDawn = isEastSun ? vec3(1.30, 0.84, 1.04) : vec3(1.52, 0.74, 0.46);
     vec3 moonCol = vec3(0.24, 0.30, 0.44);
@@ -816,11 +905,16 @@ void main() {
 
     if (canMarch) {
         bool pureTower = (uPrevMoodA.y >= 0.95 && uNextMoodA.y >= 0.95);
+        bool pureOver = (uPrevMoodB.z >= 0.95 && uNextMoodB.z >= 0.95);
+        bool pureStorm = (uPrevMoodB.x >= 0.95 && uNextMoodB.x >= 0.95);
         // 统一平缓延展视距：只要锋面任一侧含独峰巨云就放宽视距，防止远端巨塔被截断
         float segLen = min(tEnd - tStart, mix(mix(14500.0, 10800.0, anyWave * (1.0 - towerBlend)), 25500.0, towerBlend));
-        float baseStep = pureTower ? 72.0 : clamp(segLen / float(max(24, uPrimarySteps)), 80.0, 195.0);
-        // 统一所有云型的命中步长至 42~62m（对齐图 3 细腻菜花分辨率，空区仍保持快跳保帧率）
-        float hitStep = pureTower ? clamp(segLen / 260.0, 34.0, 62.0) : clamp(baseStep * 0.34, 42.0, 62.0);
+        float baseStep = pureTower ? 72.0
+                : (pureOver ? 140.0 : clamp(segLen / float(max(24, uPrimarySteps)), 80.0, 195.0));
+        // 纯阴天与纯雷暴整屏命中云层，用合理步长 + 高消光把帧率拉回流畅区间，疏云/巨塔保持精细雕刻
+        float hitStep = pureTower ? clamp(segLen / 260.0, 34.0, 62.0)
+                : (pureOver ? 84.0
+                : (pureStorm ? clamp(baseStep * 0.42, 62.0, 86.0) : clamp(baseStep * 0.34, 42.0, 62.0)));
         float skipMul = mix(1.62, 1.24, anyWave);
         float jitter = interleavedNoise(gl_FragCoord.xy);
         float t = tStart + (pureTower ? 26.0 : baseStep) * jitter;
@@ -828,10 +922,11 @@ void main() {
         float weightedDist = 0.0;
         float weightSum = 0.0;
         float wCongSum = 0.0;
-        float wStormSum = 0.0;
+        float wOverSum = 0.0;
         vec3 skyHorSum = vec3(0.0);
         int zeroHits = 0;
-        int stepBudget = pureTower ? 128 : min(128, uPrimarySteps + int(towerBlend * 40.0));
+        int stepBudget = pureTower ? 128
+                : (pureOver ? 44 : (pureStorm ? min(64, uPrimarySteps) : min(128, uPrimarySteps + int(towerBlend * 40.0))));
 
         for (int i = 0; i < 128; i++) {
             if (i >= stepBudget || t >= tEnd || transmittance < 0.012) break;
@@ -841,29 +936,34 @@ void main() {
             float hNorm = clamp((distFromCenter - rIn) / max(1.0, rOut - rIn), 0.0, 1.0);
 
             bool detail = pureTower ? true : (zeroHits < 2);
-            float coreBright, envDist, towerH;
+            float coreBright, envDist, towerH, overThick;
             bool hitTower;
-            vec2 activeCell, activeCenter, hitMB;
+            vec2 activeCell, activeCenter;
+            vec3 hitMB;
             vec4 hitMA;
             float dens = sampleCloudDensity(
                     p, planetCenter, rIn, rOut, detail,
                     false, vec2(0.0), vec2(0.0),
-                    coreBright, envDist, towerH, hitTower, activeCell, activeCenter, hitMA, hitMB);
+                    coreBright, envDist, towerH, hitTower, activeCell, activeCenter, hitMA, hitMB, overThick);
 
             if (dens > 0.002) {
-                // 近细远省：7km 内保持 42~62m 精细雕刻，超过 7km 平滑放宽至 80~116m 避免预算耗尽出条纹
-                float distStepMul = pureTower ? 1.0 : (1.0 + smoothstep(7000.0, 14500.0, t) * 0.88);
+                // 近细远省：纯阴天/纯雷暴更快放宽远步避免整屏过采样
+                float distStepMul = pureTower ? 1.0
+                        : (pureOver ? (1.0 + smoothstep(4500.0, 14500.0, t) * 1.15)
+                        : (pureStorm ? (1.0 + smoothstep(5500.0, 14500.0, t) * 1.05)
+                        : (1.0 + smoothstep(7000.0, 14500.0, t) * 0.88)));
                 float stepLen = hitStep * distStepMul;
                 if (zeroHits > (pureTower ? 0 : 2)) {
                     float backT = pureTower ? mix(prevT, t, 0.45) : max(tStart, t - baseStep * 0.55);
-                    float backCore, backEnv, backTH;
+                    float backCore, backEnv, backTH, backOverThick;
                     bool backHit;
-                    vec2 backCell, backCenter, backMB;
+                    vec2 backCell, backCenter;
+                    vec3 backMB;
                     vec4 backMA;
                     float backDens = sampleCloudDensity(
                             ro + rd * backT, planetCenter, rIn, rOut, true,
                             false, vec2(0.0), vec2(0.0),
-                            backCore, backEnv, backTH, backHit, backCell, backCenter, backMA, backMB);
+                            backCore, backEnv, backTH, backHit, backCell, backCenter, backMA, backMB, backOverThick);
                     if (backDens > 0.002) {
                         t = backT;
                         p = ro + rd * t;
@@ -878,33 +978,41 @@ void main() {
                         activeCenter = backCenter;
                         hitMA = backMA;
                         hitMB = backMB;
+                        overThick = backOverThick;
                     } else if (!detail) {
                         dens = sampleCloudDensity(
                                 p, planetCenter, rIn, rOut, true,
                                 false, vec2(0.0), vec2(0.0),
-                                coreBright, envDist, towerH, hitTower, activeCell, activeCenter, hitMA, hitMB);
+                                coreBright, envDist, towerH, hitTower, activeCell, activeCenter, hitMA, hitMB, overThick);
                     }
                 } else if (!detail) {
                     dens = sampleCloudDensity(
                             p, planetCenter, rIn, rOut, true,
                             false, vec2(0.0), vec2(0.0),
-                            coreBright, envDist, towerH, hitTower, activeCell, activeCenter, hitMA, hitMB);
+                            coreBright, envDist, towerH, hitTower, activeCell, activeCenter, hitMA, hitMB, overThick);
                 }
                 zeroHits = 0;
                 if (dens > 0.002) {
                     float hCong = hitMA.y;
                     float hStorm = hitMB.x;
                     float hPost = hitMB.y;
-                    float hDawn = dawnBase * (1.0 - hStorm * 0.78);
-                    float hDusk = duskBase * (1.0 - hStorm * 0.80);
+                    float hOver = hitMB.z;
+                    float hDawn = dawnBase * (1.0 - clamp(hStorm * 0.78 + hOver * 0.75, 0.0, 1.0));
+                    float hDusk = duskBase * (1.0 - clamp(hStorm * 0.80 + hOver * 0.75, 0.0, 1.0));
 
-                    // 按命中点本地云态着色：同一帧可同时呈现“顺风侧暖白晴云 + 逆风侧青黑雨墙”
+                    // 按命中点本地云态着色：同一帧可同时呈现“顺风侧暖白晴云 + 逆风侧银灰阴云/青黑雨墙”
                     vec3 noonSun = mix(vec3(1.28, 1.24, 1.17), vec3(1.28, 1.23, 1.14), hCong * 0.7 + hPost * 0.4);
                     vec3 directCol = mix(moonCol, mix(noonSun, duskSun, max(hDawn * 0.78, hDusk)), highSunFactor);
                     vec3 ambTop = mix(vec3(0.048, 0.070, 0.128), mix(vec3(0.58, 0.72, 0.88), vec3(0.62, 0.74, 0.90), hCong), highSunFactor);
                     vec3 ambBot = mix(vec3(0.020, 0.030, 0.062), mix(vec3(0.26, 0.36, 0.52), vec3(0.21, 0.28, 0.42), hCong), highSunFactor);
                     ambBot = mix(ambBot, vec3(0.14, 0.20, 0.35), hDusk * 0.72);
                     ambTop = mix(ambTop, vec3(0.35, 0.43, 0.60), hDusk * 0.45);
+                    if (hOver > 0.02) {
+                        // 纯阴天：拉开明暗层次——薄处珍珠银白微透光，厚处冷中板岩灰（绝不糊成一片平灰）
+                        directCol = mix(directCol, mix(vec3(0.060, 0.070, 0.100), vec3(0.88, 0.90, 0.95), dayFactor), hOver * 0.90);
+                        ambTop = mix(ambTop, mix(vec3(0.065, 0.078, 0.112), vec3(0.92, 0.95, 1.00), dayFactor), hOver * 0.94);
+                        ambBot = mix(ambBot, mix(vec3(0.025, 0.032, 0.052), vec3(0.24, 0.28, 0.34), dayFactor), hOver * 0.94);
+                    }
                     if (hStorm > 0.02) {
                         directCol = mix(directCol, mix(vec3(0.12, 0.15, 0.21), vec3(0.48, 0.52, 0.58), dayFactor), hStorm * 0.76);
                         ambTop = mix(ambTop, mix(vec3(0.045, 0.055, 0.088), vec3(0.24, 0.28, 0.35), dayFactor), hStorm * 0.86);
@@ -918,11 +1026,31 @@ void main() {
                         directCol = mix(directCol, uExternalMoodTint * 1.15, uExternalMoodBlend * 0.65);
                         ambBot = mix(ambBot, uExternalMoodTint * 0.32, uExternalMoodBlend * 0.75);
                     }
-                    vec3 localSkyHor = mix(clearSkyHor, stormSkyHor, hStorm * 0.82);
+                    vec3 localSkyHor = mix(mix(clearSkyHor, overSkyHor, hOver * 0.92), stormSkyHor, hStorm * 0.82);
 
-                    float lightEnergy = computeLightEnergy(
-                            p, lightDir, planetCenter, rIn, rOut, cosLight, dens, hNorm, hCong,
-                            hitTower, activeCell, activeCenter);
+                    float lightEnergy;
+                    if (hOver >= 0.90) {
+                        // 纯阴天专用极速厚度透光：1 次阴影粗检 + 厚度透射曲线 + 柔向前散射
+                        float thinLight = 1.0 - smoothstep(0.14, 0.88, overThick);
+                        float sunSide = 0.72 + 0.34 * max(0.0, cosLight);
+                        float dummyC, dummyE, dummyT2, dummyOT;
+                        bool dummyH2;
+                        vec2 dummyC2, dummyCn2;
+                        vec3 dummyMB2;
+                        vec4 dummyMA2;
+                        float shadowD = sampleCloudDensity(
+                                p + lightDir * 280.0, planetCenter, rIn, rOut, false,
+                                false, vec2(0.0), vec2(0.0),
+                                dummyC, dummyE, dummyT2, dummyH2, dummyC2, dummyCn2, dummyMA2, dummyMB2, dummyOT);
+                        float selfShade = exp(-shadowD * 0.85);
+                        lightEnergy = clamp(mix(0.18, 1.02, thinLight * 0.72 + selfShade * 0.28) * sunSide, 0.14, 1.35);
+                    } else {
+                        int effLightSteps = (hStorm > 0.85) ? min(uLightSteps, 3) : uLightSteps;
+                        lightEnergy = computeLightEnergy(
+                                p, lightDir, planetCenter, rIn, rOut, cosLight, dens, hNorm, hCong,
+                                hitTower, activeCell, activeCenter, effLightSteps);
+                    }
+
                     vec3 ambient;
                     if (hCong > 0.01 && hitTower) {
                         vec3 tAmbMid = mix(vec3(0.042, 0.062, 0.118), vec3(0.48, 0.59, 0.76), highSunFactor);
@@ -930,13 +1058,18 @@ void main() {
                         vec3 towerAmb = mix(ambBot, mix(tAmbMid, ambTop, smoothstep(0.36, 0.92, towerH)), smoothstep(0.03, 0.25, towerH));
                         vec3 genAmb = mix(ambBot, ambTop, smoothstep(0.0, 0.85, hNorm));
                         ambient = mix(genAmb, towerAmb, hCong);
+                    } else if (hOver > 0.02) {
+                        vec3 stdAmb = mix(ambBot, ambTop, smoothstep(0.0, 0.85, hNorm));
+                        // 阴天云层薄处多吃天顶柔白散射光，厚肚沉为冷板岩灰
+                        vec3 overAmb = mix(ambBot, ambTop, clamp(0.14 + (1.0 - overThick) * 0.68 + hNorm * 0.24, 0.0, 1.0));
+                        ambient = mix(stdAmb, overAmb, hOver);
                     } else {
                         ambient = mix(ambBot, ambTop, smoothstep(0.0, 0.85, hNorm));
                     }
                     float dirWeight = mix(0.72, 0.76, hCong);
                     float ambWeight = mix(0.56, 0.58, hCong);
-                    // 远景（>7.5km）温和抬柔云底阴影，更自然融入蔚蓝天际淡雾
-                    float farSoft = smoothstep(7500.0, 16500.0, t) * (1.0 - hStorm * 0.70);
+                    // 远景（>7.5km）温和抬柔云底阴影，更自然融入天际淡雾
+                    float farSoft = smoothstep(7500.0, 16500.0, t) * (1.0 - clamp(hStorm * 0.70 + hOver * 0.35, 0.0, 1.0));
                     ambient = mix(ambient, max(ambient, localSkyHor * 0.92), farSoft * 0.34);
                     vec3 luminance = directCol * lightEnergy * dirWeight + ambient * ambWeight;
                     if (coreBright > 0.01) {
@@ -946,7 +1079,8 @@ void main() {
                         luminance += evalLightningScatter(p, heightWorld, dens, hNorm) * hStorm;
                     }
 
-                    float sigmaExt = mix(0.022, 0.028, hCong);
+                    float sigmaExt = mix(mix(0.022, 0.028, hCong), 0.032, hStorm);
+                    sigmaExt = mix(sigmaExt, 0.044, hOver);
                     float contactFade = isTerrainPixel ? smoothstep(0.0, 48.0, maxSceneDist - t) : 1.0;
                     float stepAlpha = 1.0 - exp(-dens * sigmaExt * contactFade * stepLen);
                     float wt = transmittance * stepAlpha;
@@ -954,7 +1088,7 @@ void main() {
                     accumLight += wt * luminance;
                     weightedDist += wt * t;
                     wCongSum += wt * hCong;
-                    wStormSum += wt * hStorm;
+                    wOverSum += wt * hOver;
                     skyHorSum += wt * localSkyHor;
                     weightSum += wt;
                     transmittance *= (1.0 - stepAlpha);
@@ -982,12 +1116,15 @@ void main() {
             float invW = 1.0 / max(1e-4, weightSum);
             float avgDist = weightedDist * invW;
             float avgCong = wCongSum * invW;
+            float avgOver = wOverSum * invW;
             vec3 avgSkyHor = skyHorSum * invW;
-            float aerial = 1.0 - exp(-avgDist * mix(0.000088, 0.000038, avgCong));
+            float aerialK = mix(mix(0.000088, 0.000038, avgCong), 0.000048, avgOver);
+            float aerial = 1.0 - exp(-avgDist * aerialK);
             vec3 cloudCol = accumLight / max(1e-4, cloudAlpha);
             // ACES 式柔和高光滚降：奶白顶面立体通透，彻底杜绝纯白死块
             cloudCol = acesSoft(cloudCol * mix(1.04, 1.12, avgCong));
-            cloudCol = mix(cloudCol, avgSkyHor, clamp(aerial * mix(0.58, 0.34, avgCong), 0.0, 0.64));
+            float aerialCap = mix(mix(0.58, 0.34, avgCong), 0.42, avgOver);
+            cloudCol = mix(cloudCol, avgSkyHor, clamp(aerial * aerialCap, 0.0, 0.64));
             float horizFade = (camR < rIn) ? smoothstep(-0.02, mix(0.032, 0.022, avgCong), rd.y) : 1.0;
             float farFade = (1.0 - smoothstep(mix(13500.0, 18000.0, avgCong), mix(20200.0, 25600.0, avgCong), avgDist)) * horizFade;
             cloudAlpha *= farFade;

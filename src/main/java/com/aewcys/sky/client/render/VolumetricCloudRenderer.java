@@ -145,17 +145,19 @@ public final class VolumetricCloudRenderer {
                     SkyMoodController.getPrevWeight(1),
                     SkyMoodController.getPrevWeight(2),
                     SkyMoodController.getPrevWeight(3));
-            GL20.glUniform2f(uSkyPrevMoodB,
+            GL20.glUniform3f(uSkyPrevMoodB,
                     SkyMoodController.getPrevWeight(4),
-                    SkyMoodController.getPrevWeight(5));
+                    SkyMoodController.getPrevWeight(5),
+                    SkyMoodController.getPrevWeight(6));
             GL20.glUniform4f(uSkyNextMoodA,
                     SkyMoodController.getNextWeight(0),
                     SkyMoodController.getNextWeight(1),
                     SkyMoodController.getNextWeight(2),
                     SkyMoodController.getNextWeight(3));
-            GL20.glUniform2f(uSkyNextMoodB,
+            GL20.glUniform3f(uSkyNextMoodB,
                     SkyMoodController.getNextWeight(4),
-                    SkyMoodController.getNextWeight(5));
+                    SkyMoodController.getNextWeight(5),
+                    SkyMoodController.getNextWeight(6));
             GL20.glUniform4f(uSkyFrontDirPos,
                     SkyMoodController.getFrontDirX(),
                     SkyMoodController.getFrontDirZ(),
@@ -296,17 +298,19 @@ public final class VolumetricCloudRenderer {
                     SkyMoodController.getPrevWeight(1),
                     SkyMoodController.getPrevWeight(2),
                     SkyMoodController.getPrevWeight(3));
-            GL20.glUniform2f(uPrevMoodB,
+            GL20.glUniform3f(uPrevMoodB,
                     SkyMoodController.getPrevWeight(4),
-                    SkyMoodController.getPrevWeight(5));
+                    SkyMoodController.getPrevWeight(5),
+                    SkyMoodController.getPrevWeight(6));
             GL20.glUniform4f(uNextMoodA,
                     SkyMoodController.getNextWeight(0),
                     SkyMoodController.getNextWeight(1),
                     SkyMoodController.getNextWeight(2),
                     SkyMoodController.getNextWeight(3));
-            GL20.glUniform2f(uNextMoodB,
+            GL20.glUniform3f(uNextMoodB,
                     SkyMoodController.getNextWeight(4),
-                    SkyMoodController.getNextWeight(5));
+                    SkyMoodController.getNextWeight(5),
+                    SkyMoodController.getNextWeight(6));
             GL20.glUniform4f(uFrontDirPos,
                     SkyMoodController.getFrontDirX(),
                     SkyMoodController.getFrontDirZ(),

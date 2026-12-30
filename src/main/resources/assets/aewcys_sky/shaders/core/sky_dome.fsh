@@ -12,11 +12,11 @@ uniform float uTime;
 uniform float uSunAngle;
 uniform float uEasternTint;
 
-// 平流锋面双态气象权重：A=(晴空万里, 独峰巨云, 毛卷云, 排云异兆), B=(黑云雷暴, 雨后初霁)
+// 平流锋面双态气象权重：A=(晴空万里, 独峰巨云, 毛卷云, 排云异兆), B=(黑云雷暴, 雨后初霁, 纯阴天)
 uniform vec4 uPrevMoodA;
-uniform vec2 uPrevMoodB;
+uniform vec3 uPrevMoodB;
 uniform vec4 uNextMoodA;
-uniform vec2 uNextMoodB;
+uniform vec3 uNextMoodB;
 uniform vec4 uFrontDirPos;      // xy=风向单位向量, z=锋面相对锚点距离, w=半带宽(<=1 表示稳定态)
 uniform vec2 uFrontOriginRelXZ; // 世界锚点 - 相机XZ
 uniform vec2 uLightningPower;
@@ -27,7 +27,7 @@ float hash21(vec2 p) {
     return fract(p.x * p.y);
 }
 
-void evalSkyMood(vec3 rd, out vec4 moodA, out vec2 moodB) {
+void evalSkyMood(vec3 rd, out vec4 moodA, out vec3 moodB) {
     if (uFrontDirPos.w <= 1.0) {
         moodA = uNextMoodA;
         moodB = uNextMoodB;
@@ -52,7 +52,7 @@ void evalSkyMood(vec3 rd, out vec4 moodA, out vec2 moodB) {
             moodA.w += lead;
         }
     }
-    float s = moodA.x + moodA.y + moodA.z + moodA.w + moodB.x + moodB.y;
+    float s = moodA.x + moodA.y + moodA.z + moodA.w + moodB.x + moodB.y + moodB.z;
     if (s > 1e-4) {
         moodA /= s;
         moodB /= s;
@@ -67,19 +67,19 @@ void main() {
     vec3 rd = normalize((uInvView * vec4(viewFar.xyz, 0.0)).xyz);
 
     vec4 moodA;
-    vec2 moodB;
+    vec3 moodB;
     evalSkyMood(rd, moodA, moodB);
 
     vec3 sunDir = normalize(vec3(-sin(uSunAngle), cos(uSunAngle), 0.0));
     vec3 moonDir = -sunDir;
     float sunH = sunDir.y;
     float dayFactor = smoothstep(-0.32, 0.20, sunH);
-    float dawnMask = exp(-pow((sunH + 0.05) / 0.27, 2.0)) * (1.0 - moodB.x * 0.78);
+    float dawnMask = exp(-pow((sunH + 0.05) / 0.27, 2.0)) * (1.0 - clamp(moodB.x * 0.78 + moodB.z * 0.72, 0.0, 1.0));
 
     float h = clamp(rd.y, 0.0, 1.0);
     float sunDot = dot(rd, sunDir);
     float moonDot = dot(rd, moonDir);
-    float nightFactor = (1.0 - dayFactor) * (1.0 - moodB.x * 0.88);
+    float nightFactor = (1.0 - dayFactor) * (1.0 - clamp(moodB.x + moodB.z, 0.0, 1.0) * 0.90);
 
     // 平缓蔚蓝晴空（略贴近 Voxy 远山青灰淡雾，无水平亮线）
     vec3 dayZenith = mix(vec3(0.11, 0.31, 0.66), vec3(0.10, 0.32, 0.67), moodA.y * 0.65 + moodB.y * 0.5);
@@ -138,7 +138,7 @@ void main() {
     vec3 sky = mix(nightSky, daySky, dayFactor);
     sky = mix(sky, dawnSky, dawnMask * 0.78);
 
-    float sunVis = smoothstep(-0.08, 0.06, sunDir.y) * (1.0 - moodB.x * 0.90);
+    float sunVis = smoothstep(-0.08, 0.06, sunDir.y) * (1.0 - clamp(moodB.x * 0.90 + moodB.z * 0.96, 0.0, 1.0));
     float sunGlowWide = pow(max(0.0, sunDot), 18.0);
     float sunGlowTight = pow(max(0.0, sunDot), 650.0);
     float sunDisk = smoothstep(0.99974, 0.99982, sunDot);
@@ -146,7 +146,7 @@ void main() {
     sky += vec3(1.22, 1.08, 0.88) * sunGlowTight * 0.42 * sunVis;
     sky = mix(sky, vec3(2.00, 1.90, 1.66), sunDisk * sunVis);
 
-    float moonVis = smoothstep(-0.10, 0.08, moonDir.y) * (1.0 - moodB.x * 0.90);
+    float moonVis = smoothstep(-0.10, 0.08, moonDir.y) * (1.0 - clamp(moodB.x + moodB.z, 0.0, 1.0) * 0.92);
     float moonHalo = pow(max(0.0, moonDot), 96.0) * 0.22;
     float moonDisk = smoothstep(0.99980, 0.99986, moonDot);
     sky += vec3(0.28, 0.36, 0.54) * moonHalo * moonVis * (1.0 - moonDisk);
@@ -162,6 +162,14 @@ void main() {
         sky = mix(sky, moonCol, moonDisk * moonVis);
     }
 
+    if (moodB.z > 0.02) {
+        vec3 overHorizon = mix(vec3(0.048, 0.056, 0.080), vec3(0.62, 0.65, 0.70), dayFactor);
+        vec3 overZenith = mix(vec3(0.028, 0.036, 0.056), vec3(0.52, 0.56, 0.62), dayFactor);
+        vec3 overSky = mix(overHorizon, overZenith, pow(h, 0.65));
+        float softSunVeil = pow(max(0.0, sunDot), 7.0) * 0.14 * smoothstep(-0.08, 0.10, sunDir.y);
+        overSky += vec3(0.90, 0.92, 0.95) * softSunVeil;
+        sky = mix(sky, overSky, moodB.z * 0.92);
+    }
     if (moodB.x > 0.02) {
         vec3 stormSky = mix(vec3(0.032, 0.044, 0.075), vec3(0.20, 0.25, 0.32), dayFactor);
         stormSky += vec3(0.10, 0.13, 0.22) * clamp(uLightningPower.x + uLightningPower.y, 0.0, 1.0) * 0.55;

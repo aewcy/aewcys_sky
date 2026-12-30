@@ -12,9 +12,9 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * 雷暴压暗客户端天空光照（不影响火把/灯笼等方块光，也不改动服务端天气）：
+ * 阴天/雷暴压暗客户端天空光照（不影响火把/灯笼等方块光，也不改动服务端天气）：
  * - 仅在独显体积云开启且目标维度生效时运行，开光影自动避让；
- * - 黑云压顶时把正午阳光平滑压到约 36% 阴暗雷雨亮度，夜间不反向提亮；
+ * - 纯阴天把正午阳光柔和压到约 72% 阴凉亮度；黑云雷暴压到约 36%，夜间不反向提亮；
  * - 云内雷电闷闪瞬间短暂提亮一点天空光，天地联动更身临其境。
  */
 @Mixin(ClientLevel.class)
@@ -30,11 +30,18 @@ public abstract class ClientLevelSkyDarkenMixin {
             return;
         }
         float wStorm = SkyMoodController.getWStorm();
-        if (wStorm <= 0.01f) {
+        float wOvercast = SkyMoodController.getWOvercast();
+        if (wStorm <= 0.01f && wOvercast <= 0.01f) {
             return;
         }
         float base = cir.getReturnValueF();
-        float target = Math.min(base, Mth.lerp(wStorm, base, 0.36f));
+        float stormTarget = Mth.lerp(wStorm, base, 0.36f);
+        float overcastTarget = Mth.lerp(wOvercast, base, 0.72f);
+        float target = Math.min(base, Math.min(stormTarget, overcastTarget));
+        if (wStorm > 0.01f && wOvercast > 0.01f) {
+            float t = wStorm / Math.max(1e-4f, wStorm + wOvercast);
+            target = Math.min(base, Mth.lerp(t, overcastTarget, stormTarget));
+        }
         float flash = SkyStormEffectController.getGroundFlashPulse();
         if (flash > 0.002f) {
             target = Math.min(1.0f, target + flash * 1.45f);

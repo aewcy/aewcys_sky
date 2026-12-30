@@ -23,7 +23,8 @@ public final class SkyMoodController {
         CIRRUS_FEATHER("毛卷云"),
         WAVE_OMEN("排云异兆"),
         STORM_BREAK("破光雷暴"),
-        POST_RAIN("雨后初霁");
+        POST_RAIN("雨后初霁"),
+        OVERCAST("纯阴天");
 
         public final String labelZh;
 
@@ -47,12 +48,12 @@ public final class SkyMoodController {
 
     private static final Random RNG = new Random();
 
-    // 顺风侧（旧气象，正在飘走）与逆风侧（新气象，正在推来）的 6 态权重
-    // 索引：0=FAIR, 1=CONGESTUS, 2=CIRRUS, 3=WAVE, 4=STORM, 5=POST_RAIN
-    private static final float[] prevWeights = {1, 0, 0, 0, 0, 0};
-    private static final float[] nextWeights = {1, 0, 0, 0, 0, 0};
-    private static final float[] localWeights = {1, 0, 0, 0, 0, 0};
-    private static final float[] tempTargetWeights = new float[6];
+    // 顺风侧（旧气象，正在飘走）与逆风侧（新气象，正在推来）的 7 态权重
+    // 索引：0=FAIR, 1=CONGESTUS, 2=CIRRUS, 3=WAVE, 4=STORM, 5=POST_RAIN, 6=OVERCAST
+    private static final float[] prevWeights = {1, 0, 0, 0, 0, 0, 0};
+    private static final float[] nextWeights = {1, 0, 0, 0, 0, 0, 0};
+    private static final float[] localWeights = {1, 0, 0, 0, 0, 0, 0};
+    private static final float[] tempTargetWeights = new float[7];
 
     private static CloudMood prevMood = CloudMood.FAIR_SCATTERED;
     private static CloudMood nextMood = CloudMood.FAIR_SCATTERED;
@@ -171,10 +172,13 @@ public final class SkyMoodController {
             } else if (postRainTimerSec > 0.0f || (rain >= 0.04f && rainFalling)) {
                 desiredMood = CloudMood.POST_RAIN;
             } else {
-                // 晴朗周期：约 2 分钟一段节奏，交替推出疏云、独峰巨云与毛卷云
+                // 晴朗周期：约 2 分钟一段节奏，交替推出疏云、独峰巨云、毛卷云与偶发纯阴天
                 double cycle = (level.getGameTime() + partialTick) / 2400.0;
                 float waveA = (float) Math.sin(cycle * 1.15);
-                if (waveA > 0.45f) {
+                float waveB = (float) Math.sin(cycle * 0.43 + 1.9);
+                if (waveB > 0.85f) {
+                    desiredMood = CloudMood.OVERCAST;
+                } else if (waveA > 0.45f) {
                     desiredMood = CloudMood.CUMULUS_CONGESTUS;
                 } else if (waveA < -0.68f) {
                     desiredMood = CloudMood.CIRRUS_FEATHER;
@@ -335,7 +339,7 @@ public final class SkyMoodController {
 
     private static void recomputeLocalWeights(Vec3 camPos) {
         if (!frontActive) {
-            System.arraycopy(nextWeights, 0, localWeights, 0, 6);
+            System.arraycopy(nextWeights, 0, localWeights, 0, 7);
             localFrontMix = 1.0f;
             return;
         }
@@ -347,7 +351,7 @@ public final class SkyMoodController {
     }
 
     private static void mixMoodWeights(float[] a, float[] b, float f, float[] out) {
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             out[i] = Mth.lerp(f, a[i], b[i]);
         }
         // 晴 -> 雷暴前缘自动补上「排云异兆」滚云脊，和着色器口径一致
@@ -356,25 +360,25 @@ public final class SkyMoodController {
             float lead = (float) Math.exp(-Math.pow((f - 0.30f) / 0.22f, 2.0)) * 0.58f * stormDelta;
             if (lead > 0.005f) {
                 float keep = 1.0f - lead;
-                for (int i = 0; i < 6; i++) {
+                for (int i = 0; i < 7; i++) {
                     out[i] *= keep;
                 }
                 out[3] += lead;
             }
         }
         float sum = 0.0f;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             sum += out[i];
         }
         if (sum > 1e-4f) {
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i < 7; i++) {
                 out[i] /= sum;
             }
         }
     }
 
     private static void setWeights(float[] out, CloudMood mood) {
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             out[i] = 0.0f;
         }
         int idx = switch (mood) {
@@ -383,6 +387,7 @@ public final class SkyMoodController {
             case WAVE_OMEN -> 3;
             case STORM_BREAK -> 4;
             case POST_RAIN -> 5;
+            case OVERCAST -> 6;
             default -> 0;
         };
         out[idx] = 1.0f;
@@ -396,6 +401,7 @@ public final class SkyMoodController {
             case "WAVE_OMEN" -> CloudMood.WAVE_OMEN;
             case "STORM_BREAK" -> CloudMood.STORM_BREAK;
             case "POST_RAIN" -> CloudMood.POST_RAIN;
+            case "OVERCAST" -> CloudMood.OVERCAST;
             default -> fallback;
         };
     }
@@ -446,6 +452,7 @@ public final class SkyMoodController {
     public static float getWWave() { return localWeights[3]; }
     public static float getWStorm() { return localWeights[4]; }
     public static float getWPostRain() { return localWeights[5]; }
+    public static float getWOvercast() { return localWeights[6]; }
     public static float getLocalFrontMix() { return localFrontMix; }
 
     // 着色器锋面参数导出
